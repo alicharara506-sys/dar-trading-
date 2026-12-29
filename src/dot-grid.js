@@ -20,7 +20,17 @@ export function mountDotGrid(host, opts = {}) {
   const wave = opts.wave ?? 1.6;       // how far the idle wave moves each dot, px
   const base = opts.base ?? [21, 23, 26, COARSE ? 0.17 : 0.13];
   const lit = opts.lit ?? [217, 79, 30, 0.95];
-  const frameMs = COARSE ? 32 : 0;     // ~30 fps on phones
+  const baseCss = `rgba(${base[0]},${base[1]},${base[2]},${base[3]})`;
+  const BUCKETS = 16;
+  const palette = Array.from({ length: BUCKETS }, (_, b) => {
+    const k = (b + 0.5) / BUCKETS;
+    const c = base.map((v, q) => Math.round(v + (lit[q] - v) * k));
+    return `rgba(${c[0]},${c[1]},${c[2]},${c[3]})`;
+  });
+  const reach2 = reach * reach;
+  const litDots = [];
+  let diagBase = new Float32Array(1), cosD = new Float32Array(1), sinD = new Float32Array(1);
+  let diagCount = 1;
 
   const canvas = document.createElement('canvas');
   canvas.className = 'dg-canvas';
@@ -33,14 +43,22 @@ export function mountDotGrid(host, opts = {}) {
   let gx = -9999, gy = -9999;          // where the glow is now (eases toward its target)
   let tx = 0, ty = 0;                  // where it is heading
   let px = 0, py = 0, lastTouch = -1e9; // last pointer / finger position
-  let frame = 0, visible = true, last = 0;
+  let frame = 0, visible = true, last = 0, following = false;
+  let rect = { left: 0, top: 0, right: 0, bottom: 0 };
 
   function resize() {
     const r = host.getBoundingClientRect();
+    rect = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
     w = Math.max(1, Math.round(r.width)); h = Math.max(1, Math.round(r.height));
-    dpr = Math.min(devicePixelRatio || 1, COARSE ? 1.25 : 1.5);
+    // Cap the backing store so a 4K screen never allocates a huge canvas.
+    const raw = Math.min(devicePixelRatio || 1, COARSE ? 1.25 : 1.5);
+    dpr = Math.max(0.6, Math.min(raw, Math.sqrt(4500000 / Math.max(1, w * h))));
     canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
     cols = Math.ceil(w / gap) + 1; rows = Math.ceil(h / gap) + 1;
+    diagCount = cols + rows - 1;
+    diagBase = new Float32Array(diagCount); cosD = new Float32Array(diagCount); sinD = new Float32Array(diagCount);
+    const ox = (w - (cols - 1) * gap) / 2, oy = (h - (rows - 1) * gap) / 2;
+    for (let d = 0; d < diagCount; d++) diagBase[d] = (ox + oy + d * gap) * 0.018;
     if (gx < -999) { gx = w * 0.7; gy = h * 0.35; }
     draw(performance.now());
   }
@@ -51,20 +69,24 @@ export function mountDotGrid(host, opts = {}) {
     ctx.clearRect(0, 0, w, h);
     const ox = (w - (cols - 1) * gap) / 2, oy = (h - (rows - 1) * gap) / 2;
     const r0 = size / 2, lean = REDUCED ? push * 0.5 : push, sway = REDUCED ? wave * 0.7 : wave;
-    const litDots = [];
-    ctx.fillStyle = `rgba(${base[0]},${base[1]},${base[2]},${base[3]})`;
+    const waveT = t * 1.4;
+    // Every dot on a diagonal shares one phase, so only cols+rows trig calls are needed.
+    for (let d = 0; d < diagCount; d++) {
+      const ph = diagBase[d] - waveT;
+      cosD[d] = Math.cos(ph) * sway; sinD[d] = Math.sin(ph) * sway;
+    }
+    litDots.length = 0;
+    ctx.fillStyle = baseCss;
     ctx.beginPath();
     for (let j = 0; j < rows; j++) {
       for (let i = 0; i < cols; i++) {
-        let x = ox + i * gap, y = oy + j * gap;
-        {                                    // the idle wave, travelling diagonally
-          const ph = (x + y) * 0.018 - t * 1.4;
-          x += Math.cos(ph) * sway; y += Math.sin(ph) * sway;
-        }
-        const dx = x - gx, dy = y - gy, d = Math.hypot(dx, dy);
-        if (d < reach) {
-          let k = 1 - d / reach; k = k * k * (3 - 2 * k);
-          if (d > 0.5 && lean) { x += (dx / d) * lean * k; y += (dy / d) * lean * k; }
+        const dg = i + j;
+        let x = ox + i * gap + cosD[dg], y = oy + j * gap + sinD[dg];
+        const dx = x - gx, dy = y - gy, dist2 = dx * dx + dy * dy;
+        if (dist2 < reach2) {
+          const dist = Math.sqrt(dist2);
+          let k = 1 - dist / reach; k = k * k * (3 - 2 * k);
+          if (dist > 0.5 && lean) { x += (dx / dist) * lean * k; y += (dy / dist) * lean * k; }
           litDots.push(x, y, k);
         } else {
           ctx.moveTo(x + r0, y);
@@ -73,21 +95,28 @@ export function mountDotGrid(host, opts = {}) {
       }
     }
     ctx.fill();
-    for (let n = 0; n < litDots.length; n += 3) {
-      const k = litDots[n + 2], c = base.map((v, q) => v + (lit[q] - v) * k);
-      ctx.fillStyle = `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${c[3]})`;
-      ctx.beginPath();
-      ctx.arc(litDots[n], litDots[n + 1], r0 * (1 + k * (COARSE ? 1.1 : 0.7)), 0, Math.PI * 2);
-      ctx.fill();
+    // Batch the lit dots into colour buckets instead of a new fill per dot.
+    for (let b = 0; b < BUCKETS; b++) {
+      let any = false;
+      for (let n = 0; n < litDots.length; n += 3) {
+        const k = litDots[n + 2];
+        if (Math.min(BUCKETS - 1, (k * BUCKETS) | 0) !== b) continue;
+        if (!any) { ctx.fillStyle = palette[b]; ctx.beginPath(); any = true; }
+        const rr = r0 * (1 + k * (COARSE ? 1.1 : 0.7));
+        ctx.moveTo(litDots[n] + rr, litDots[n + 1]);
+        ctx.arc(litDots[n], litDots[n + 1], rr, 0, Math.PI * 2);
+      }
+      if (any) ctx.fill();
     }
   }
 
   function tick(now) {
     frame = requestAnimationFrame(tick);
-    if (frameMs && now - last < frameMs) return;
+    const minMs = COARSE ? 32 : (following ? 16 : 32);
+    if (last && now - last < minMs) return;
     last = now;
     const t = now / 1000;
-    const following = now - lastTouch < 1200;
+    following = now - lastTouch < 1200;
     if (following) { tx = px; ty = py; }                   // following the pointer or finger
     else {                                                 // drifting on its own
       tx = w * (0.5 + 0.4 * Math.sin(t * 0.62));
@@ -101,9 +130,9 @@ export function mountDotGrid(host, opts = {}) {
   const stop = () => { cancelAnimationFrame(frame); frame = 0; };
 
   function point(clientX, clientY) {
-    const r = canvas.getBoundingClientRect();
-    if (clientY < r.top || clientY > r.bottom || clientX < r.left || clientX > r.right) return;
-    px = clientX - r.left; py = clientY - r.top;
+    if (!visible) return;
+    if (clientY < rect.top || clientY > rect.bottom || clientX < rect.left || clientX > rect.right) return;
+    px = clientX - rect.left; py = clientY - rect.top;
     lastTouch = performance.now();
   }
   const onPointer = e => point(e.clientX, e.clientY);
@@ -111,7 +140,10 @@ export function mountDotGrid(host, opts = {}) {
 
   const ro = new ResizeObserver(resize);
   ro.observe(host);
-  const io = new IntersectionObserver(([en]) => { visible = en.isIntersecting; if (visible) start(); else stop(); });
+  const io = new IntersectionObserver(([en]) => {
+    visible = en.isIntersecting;
+    if (visible) { rect = host.getBoundingClientRect(); start(); } else stop();
+  });
   io.observe(host);
   const onVis = () => { if (document.hidden) stop(); else start(); };
   document.addEventListener('visibilitychange', onVis);

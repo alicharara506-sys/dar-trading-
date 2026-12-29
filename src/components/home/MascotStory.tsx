@@ -28,6 +28,8 @@ const BRAND = { total: 'TOTAL', jadever: 'Jadever' } as const
 const CLIP_V = '4' // 4: clips 02-05 and 08 regenerated (tools dropped, calm plumbing), whole frame
 const CLIPS = ['idle-wave', 'wave-tools', 'tools-electrical', 'electrical-plumbing', 'plumbing-building', 'building-paint', 'paint-appliances', 'appliances-thumbs']
 const clipUrl = (i: number) => `/mascot/clips/${CLIPS[i]}.webm?v=${CLIP_V}`
+// Only the poses the story actually uses are worth preloading.
+const STORY_POSES = Array.from(new Set(STORY.flatMap(s => (s.then ? [s.pose, s.then] : [s.pose]))))
 // 2026-11-26 (user): the page opens ON the hello video, not on a picture. The still waits hidden
 // (data-wait) until the video plays; browsers without clips get the picture at once.
 function canPlayAlphaWebm() {
@@ -166,6 +168,7 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
   const video = useRef<HTMLVideoElement>(null)
   const clipsOk = useRef(false)
   const blobs = useRef<Record<number, string>>({})
+  const prefetchTimer = useRef<number | undefined>(undefined)
   const [clipOn, setClipOn] = useState(false)
   const [waiting, setWaiting] = useState(true) // page load: hold the still back until the hello video plays
   const clipRun = useRef(0) // bumps on every clip start/stop, so a late event from an old clip is ignored
@@ -178,6 +181,7 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
   }, [])
   const stopClip = useCallback(() => {
     clipRun.current += 1
+    window.clearTimeout(prefetchTimer.current)
     video.current?.pause()
     setClipOn(false)
   }, [])
@@ -221,7 +225,9 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
     v.onended = () => { if (run === clipRun.current) setClipOn(false) }
     v.onerror = fail
     v.play().catch(fail)
-    prefetch(i + 1)
+    // Let the current clip start before warming the next one; the first hello clip gets priority.
+    window.clearTimeout(prefetchTimer.current)
+    prefetchTimer.current = window.setTimeout(() => prefetch(i + 1), i === 0 ? 1500 : 400)
     return true
   }, [changePose, prefetch, stopClip])
 
@@ -232,25 +238,57 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
     if (!playClip(0, STORY[0].pose)) { setWaiting(false); setPose(STORY[0].pose) }
   }, [playClip])
 
-  // The step follows the scroll position inside the tall track.
+  // Stop a clip once the story is off screen or the tab is hidden, and release blob URLs on unmount.
   useEffect(() => {
-    let frame = 0
-    const read = () => {
-      frame = 0
+    const el = track.current
+    if (!el) return
+    const onVis = () => { if (document.hidden) stopClip() }
+    let io: IntersectionObserver | undefined
+    if ('IntersectionObserver' in window) {
+      io = new IntersectionObserver(([entry]) => { if (!entry.isIntersecting) stopClip() }, { threshold: 0 })
+      io.observe(el)
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => { io?.disconnect(); document.removeEventListener('visibilitychange', onVis) }
+  }, [stopClip])
+
+  useEffect(() => () => {
+    window.clearTimeout(prefetchTimer.current)
+    Object.values(blobs.current).forEach(url => { if (url) URL.revokeObjectURL(url) })
+  }, [])
+
+  // The step follows the scroll position inside the tall track. Cache the track's position and
+  // range on resize; reading getBoundingClientRect/offsetHeight on every scroll frame forced a
+  // synchronous layout after the header's progress update.
+  useEffect(() => {
+    let frame = 0, top = 0, range = 0, current = 0, alive = true
+    const measure = () => {
       const el = track.current
       if (!el) return
-      const box = el.getBoundingClientRect()
-      const range = el.offsetHeight - window.innerHeight
-      const progress = range > 0 ? Math.min(1, Math.max(0, -box.top / range)) : 0
-      setStep(Math.min(STORY.length - 1, Math.floor(progress * STORY.length)))
+      top = el.getBoundingClientRect().top + window.scrollY
+      range = el.offsetHeight - window.innerHeight
+    }
+    const read = () => {
+      frame = 0
+      if (!alive) return
+      const progress = range > 0 ? Math.min(1, Math.max(0, (window.scrollY - top) / range)) : 0
+      const next = Math.min(STORY.length - 1, Math.floor(progress * STORY.length))
+      if (next !== current) { current = next; setStep(next) }
     }
     const queue = () => { if (!frame) frame = requestAnimationFrame(read) }
+    const remeasure = () => { if (!alive) return; measure(); queue() }
+    measure()
     read()
     window.addEventListener('scroll', queue, { passive: true })
-    window.addEventListener('resize', queue)
+    window.addEventListener('resize', remeasure)
+    const ro = new ResizeObserver(remeasure)
+    if (track.current) ro.observe(track.current)
+    document.fonts?.ready.then(remeasure)
     return () => {
+      alive = false
       window.removeEventListener('scroll', queue)
-      window.removeEventListener('resize', queue)
+      window.removeEventListener('resize', remeasure)
+      ro.disconnect()
       cancelAnimationFrame(frame)
     }
   }, [])
@@ -279,8 +317,8 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
   useEffect(() => {
     const id = window.setTimeout(() => {
       // same srcset and sizes as the shown picture, so the browser preloads the file it will use
-      Object.values(MASCOT_POSES).forEach(({ src, srcSet }) => { const img = new Image(); img.sizes = STORY_SIZES; img.srcset = srcSet; img.src = src })
-    }, 900)
+      STORY_POSES.forEach(pose => { const { src, srcSet } = MASCOT_POSES[pose]; const img = new Image(); img.sizes = STORY_SIZES; img.srcset = srcSet; img.src = src })
+    }, 1200)
     return () => window.clearTimeout(id)
   }, [])
 
@@ -299,6 +337,7 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
             {STORY.map((s, i) => {
               const c = copy.steps[s.id]
               const on = i === shown
+              const near = i === step || on || i === prev || i === step + 1 || i === step - 1
               return (
                 <article key={s.id} className={on ? 'ms-panel on' : i === prev ? 'ms-panel was' : 'ms-panel'} aria-hidden={!on} inert={!on}>
                   <p className="ct-kicker ms-kicker"><i /><span className="ms-shiny">{c.kicker}</span></p>
@@ -313,7 +352,9 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
                           <a className="ms-prod" href={`/product/${p.id}?lang=${lang}`}>
                             <span className="ms-pic">{p.img === null
                               ? <i className="ms-pic-icon" dangerouslySetInnerHTML={{ __html: (CAT_ICONS as Record<string, string>)[s.id] ?? '' }} />
-                              : <img src={p.img ?? `/products/catalog/${p.code}.webp`} alt="" width={120} height={120} fetchPriority="low" decoding="async" />}</span>
+                              : near
+                                ? <img src={p.img ?? `/products/catalog/${p.code}.webp`} alt="" width={120} height={120} loading={on ? 'eager' : 'lazy'} fetchPriority="low" decoding="async" />
+                                : <span aria-hidden="true" />}</span>
                             <small className={p.brand}>{BRAND[p.brand]}</small>
                             <b>{p.name}</b>
                           </a>
@@ -348,7 +389,7 @@ export function MascotStory({ lang }: { lang: MascotLocale }) {
               onClick={() => { if (phase === 'out' || clipOn) return; setPhase('hop'); setHop(h => h + 1); setSwap(s => s + 1) }}>
               <span key={`${pose}-${hop}`} className="ms-pose" data-phase={phase} data-pose={pose} data-first={step === 0 && swap === 0}>
                 <img src={asset.src} srcSet={asset.srcSet} sizes={STORY_SIZES} alt={asset.alt[lang]} width={asset.width} height={asset.height}
-                  fetchPriority={step === 0 ? 'high' : undefined} decoding="async" />
+                  fetchPriority={step === 0 && !waiting && !clipOn ? 'high' : undefined} decoding="async" />
               </span>
               <video ref={video} className="ms-clip" muted playsInline preload="none" aria-hidden="true" tabIndex={-1} disablePictureInPicture />
             </button>

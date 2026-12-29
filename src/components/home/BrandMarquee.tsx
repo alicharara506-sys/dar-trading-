@@ -3,6 +3,7 @@
 // Home: every brand DAR sells, sliding past in an endless loop (2026-12-05).
 // Same idea as the footer's service strip: the row is drawn 4 times and slides left by half its
 // width, so the loop never shows a jump. Brands without an official logo yet show their name.
+import { useEffect, useRef, useState } from 'react'
 import { BRAND_LIST } from '@/brands.js'
 import type { MascotLocale } from '@/components/mascot/mascot.config'
 import './brand-marquee.css'
@@ -14,6 +15,16 @@ const TITLE: Record<MascotLocale, string> = {
 }
 
 export function BrandMarquee({ lang }: { lang: MascotLocale }) {
+  const ref = useRef<HTMLElement>(null)
+  const [inView, setInView] = useState(false)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    if (!('IntersectionObserver' in window)) { setInView(true); return }
+    const io = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting), { rootMargin: '120px 0px' })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [])
   const row = (copy: number) => BRAND_LIST.map(b => {
     const hidden = copy > 0
     const inner = b.logo
@@ -28,10 +39,10 @@ export function BrandMarquee({ lang }: { lang: MascotLocale }) {
     )
   })
   return (
-    <section className="bm" aria-labelledby="bm-h">
+    <section ref={ref} className={inView ? 'bm in' : 'bm'} aria-labelledby="bm-h">
       <h2 id="bm-h">{TITLE[lang]}</h2>
       <div className="bm-mask">
-        <ul className="bm-track">{[0, 1, 2, 3].flatMap(row)}</ul>
+        <ul className="bm-track">{[0, 1].flatMap(row)}</ul>
       </div>
     </section>
   )

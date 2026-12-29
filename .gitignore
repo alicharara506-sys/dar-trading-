@@ -19,3 +19,6 @@ Thumbs.db
 # Cloudflare hosting build output (npm run cf:build) and local simulator data
 .open-next/
 .wrangler/
+
+# Claude Code local permissions
+.claude/settings.local.json

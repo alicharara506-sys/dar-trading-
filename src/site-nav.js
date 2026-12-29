@@ -255,7 +255,7 @@ export function mountHeader(el, opts) {
     $('.h-cart').classList.toggle('has', count > 0);
   }
   function render() {
-    openKey = null; applied = false;
+    openKey = null; applied = false; progressEl = null; shownProgress = -1;
     el.innerHTML = html();
     const count = cartCount();
     $('#hCount').textContent = count || '';
@@ -267,6 +267,8 @@ export function mountHeader(el, opts) {
     pillWatch.observe($('.h-links'));
     requestAnimationFrame(() => movePill(null));
     applyCatalog();
+    measureScroll();
+    schedule();
   }
 
   // ---------- events (delegated on the header, so they survive a language change) ----------
@@ -319,7 +321,6 @@ export function mountHeader(el, opts) {
   // on the way from a button down into its menu. Touch screens use click only.
   el.addEventListener('pointerover', (e) => {
     if (e.pointerType !== 'mouse') return;
-    loadCatalog().then(applyCatalog);
     const t = e.target, btn = t.closest('[data-h-menu]'), link = t.closest('.h-link');
     if (link) movePill(link);
     if (btn) { clearTimeout(timer); const key = btn.dataset.hMenu; timer = setTimeout(() => openMenu(key, 'hover'), openKey ? 60 : 120); return; }
@@ -334,7 +335,7 @@ export function mountHeader(el, opts) {
     if (!e.target.closest('.h-links')?.contains(e.relatedTarget) && !openKey) movePill(null);
     if (!el.contains(e.relatedTarget) || e.relatedTarget === el) { if (openedBy === 'hover') { clearTimeout(timer); timer = setTimeout(() => closeMenu(), 220); } else if (!openKey) clearTimeout(timer); }
   });
-  el.addEventListener('focusin', (e) => { loadCatalog().then(applyCatalog); const prev = e.target.closest('.h-panel [data-h-prev]'); if (prev) setPreview(prev.dataset.hPrev); });
+  el.addEventListener('focusin', (e) => { const prev = e.target.closest('.h-panel [data-h-prev]'); if (prev) setPreview(prev.dataset.hPrev); });
   el.addEventListener('input', (e) => { if (e.target.id === 'hInput') renderResults(); });
   el.addEventListener('keydown', (e) => {
     if (e.target.id === 'hInput') {
@@ -364,17 +365,31 @@ export function mountHeader(el, opts) {
   addEventListener('pageshow', () => { if (!opts.onCart) setCart(cartCount()); });
 
   // Flush at the top of the page, a floating glass bar once it scrolls, with a progress line.
-  let ticking = false;
+  // Keep the progress transform on its own <i> and cache the scroll range: writing an inherited
+  // custom property on the header every frame invalidated styles across the whole menu tree.
+  let ticking = false, floating = false, progressEl = null, maxScroll = 0, shownProgress = -1;
+  function measureScroll() {
+    maxScroll = Math.max(0, document.documentElement.scrollHeight - innerHeight);
+  }
   function onScroll() {
     ticking = false;
-    const max = document.documentElement.scrollHeight - innerHeight;
-    el.classList.toggle('float', scrollY > 12);
-    el.style.setProperty('--p', max > 0 ? Math.min(1, scrollY / max).toFixed(4) : 0);
-    if (openKey && Math.abs(scrollY - openY) > 60) closeMenu();
+    const y = scrollY, nextFloat = y > 12;
+    if (nextFloat !== floating) { floating = nextFloat; el.classList.toggle('float', nextFloat); }
+    if (nextFloat) {
+      const p = maxScroll > 0 ? Math.min(1, y / maxScroll) : 0;
+      if (p !== shownProgress) {
+        shownProgress = p;
+        progressEl ||= el.querySelector('.h-progress i');
+        if (progressEl) progressEl.style.transform = `scaleX(${p.toFixed(4)})`;
+      }
+    }
+    if (openKey && Math.abs(y - openY) > 60) closeMenu();
   }
   const schedule = () => { if (!ticking) { ticking = true; requestAnimationFrame(onScroll); } };
+  const remeasure = () => { measureScroll(); shownProgress = -1; schedule(); };
   addEventListener('scroll', schedule, { passive: true });
-  addEventListener('resize', schedule);
+  addEventListener('resize', remeasure);
+  if ('ResizeObserver' in window) new ResizeObserver(remeasure).observe(document.body);
 
   render();
   onScroll();

@@ -17,7 +17,7 @@ const TRUCK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke
 const svcStrip = c => {
   const icons = [TRUCK, ICONS.pin, ICONS.whatsapp, ICONS.card];
   const set = hide => c.svc.map((t, i) => `<span class="sf-svc-item" ${hide ? 'aria-hidden="true"' : ''}><i>${icons[i]}</i>${t}</span><b class="sf-svc-dot" aria-hidden="true"></b>`).join('');
-  return `<div class="sf-svc"><div class="sf-svc-track">${set(false)}${set(true)}${set(true)}${set(true)}</div></div>`;
+  return `<div class="sf-svc"><div class="sf-svc-track">${set(false)}${set(true)}</div></div>`;
 };
 const BADGE = 'DAR SHOP • SFEIR RAYA • BEIRUT • ';
 const badge = () => `<span class="sf-badge" aria-hidden="true" dir="ltr">
